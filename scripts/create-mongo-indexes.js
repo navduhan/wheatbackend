@@ -56,17 +56,18 @@ const INDEX_SPECS = Object.freeze([
     collection,
     indexes: [
       { intdb: 1, qseqid: 1 },
+      { intdb: 1, sseqid: 1 },
       { intdb: 1, pident: -1, qcovs: -1, evalue: 1 },
     ],
   })),
 
-  // 6 Domain interaction collections
+  // 6 Domain interaction collections (compound Host+Pathogen serves Host prefix & Consensus intersection; single Pathogen keeps RAM lean)
   ...DOMAIN_DBS.flatMap((domName) =>
     ['aestivums', 'turgidums'].map((sp) => ({
       collection: `domain_${domName}_${sp}`,
       indexes: [
         { Host_Protein: 1, Pathogen_Protein: 1 },
-        { Pathogen_Protein: 1, Host_Protein: 1 },
+        { Pathogen_Protein: 1 },
       ],
     }))
   ),

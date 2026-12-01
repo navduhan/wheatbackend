@@ -136,19 +136,32 @@ async function queryJobResults(query = {}, { resultsDb = getResultsDb() } = {}) 
   const filter = buildResultFilter(q);
   const { limit, skip } = parsePagination(query, { defaultSize: 25, maxSize: 5000 });
 
-  const [summary, rawRows] = await Promise.all([
-    getResultSummary(Model, collectionName, q),
-    Model.find(filter).skip(skip).limit(limit).lean(),
-  ]);
+  const summary = await getResultSummary(Model, collectionName, q);
 
-  if (summary.total === 0) {
+  if (summary.total === 0 || skip >= summary.total) {
     return {
       results: [],
-      total: 0,
-      hostcount: 0,
-      pathogencount: 0,
+      total: summary.total,
+      hostcount: summary.hostcount,
+      pathogencount: summary.pathogencount,
       category: summary.category,
     };
+  }
+
+  let rawRows;
+  const baseQuery = Model.find(filter);
+  if (
+    !q &&
+    skip > 10000 &&
+    skip > summary.total / 2 &&
+    typeof baseQuery.sort === 'function'
+  ) {
+    const revSkip = Math.max(0, summary.total - skip - limit);
+    const take = Math.min(limit, summary.total - skip);
+    const revRows = await baseQuery.sort({ _id: -1 }).skip(revSkip).limit(take).lean();
+    rawRows = Array.isArray(revRows) ? [...revRows].reverse() : [];
+  } else {
+    rawRows = await baseQuery.skip(skip).limit(limit).lean();
   }
 
   return {

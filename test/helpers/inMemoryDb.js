@@ -120,8 +120,14 @@ function applyProjection(doc, projection) {
 class MockQuery {
   constructor(rowsProvider) {
     this._rowsProvider = rowsProvider;
+    this._sort = null;
     this._skip = 0;
     this._limit = null;
+  }
+
+  sort(spec) {
+    this._sort = spec;
+    return this;
   }
 
   skip(n) {
@@ -140,6 +146,12 @@ class MockQuery {
 
   async exec() {
     let rows = this._rowsProvider();
+    if (this._sort && typeof this._sort === 'object') {
+      const entries = Object.entries(this._sort);
+      if (entries.length === 1 && entries[0][0] === '_id' && entries[0][1] === -1) {
+        rows = [...rows].reverse();
+      }
+    }
     if (this._skip > 0) {
       rows = rows.slice(this._skip);
     }

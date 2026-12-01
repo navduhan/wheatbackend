@@ -351,3 +351,80 @@ test('multi-DB domain_results offset pagination and domain_summaries precomputat
   const indexSummary = await ensureIndexes(wheatDb, { logger: silentLogger });
   assert.ok(indexSummary.created >= 10);
 });
+
+test('PPI-bridged Interolog join filters partner BLAST by sseqid.$in and short-circuits 0-hit pathogen queries', async () => {
+  // 1. Pathogen accession filter: interolog_aestivums must NEVER be queried without sseqid.$in
+  const wheatDb1 = createSeededWheatDb();
+  const resultsDb1 = new InMemoryDb();
+  const pathJob = await runPpiJob(
+    {
+      category: 'interolog',
+      hspecies: 'interolog_aestivums',
+      ids: 'pathogen',
+      stype: 'accession',
+      genes: 'OAJ02622, OAJ01838',
+      intdb: 'hpidb,mint',
+      hi: 50,
+      hc: 50,
+      he: 1e-5,
+      pi: 50,
+      pc: 50,
+      pe: 1e-5,
+    },
+    { wheatDb: wheatDb1, resultsDb: resultsDb1 }
+  );
+  assert.equal(pathJob.count, 2);
+
+  const aestivumQueries = wheatDb1.queryLog.filter((q) => q.collection === 'interolog_aestivums');
+  assert.ok(aestivumQueries.length >= 2);
+  for (const q of aestivumQueries) {
+    assert.ok(
+      q.filter.sseqid && Array.isArray(q.filter.sseqid.$in),
+      'Unfiltered host BLAST side must be constrained by partner sseqid.$in'
+    );
+  }
+
+  // 2. Host accession filter: interolog_tindicas must be constrained by partner sseqid.$in
+  const wheatDb2 = createSeededWheatDb();
+  const hostJob = await runPpiJob(
+    {
+      category: 'interolog',
+      hspecies: 'interolog_aestivums',
+      ids: 'host',
+      stype: 'accession',
+      genes: 'TraesCS3A02G154800.1',
+      intdb: 'hpidb',
+      hi: 80,
+      hc: 80,
+      he: 1e-20,
+      pi: 80,
+      pc: 80,
+      pe: 1e-20,
+    },
+    { wheatDb: wheatDb2, resultsDb: resultsDb1 }
+  );
+  assert.equal(hostJob.count, 1);
+  const tindicaQueries = wheatDb2.queryLog.filter((q) => q.collection === 'interolog_tindicas');
+  assert.equal(tindicaQueries.length, 1);
+  assert.ok(tindicaQueries[0].filter.sseqid && Array.isArray(tindicaQueries[0].filter.sseqid.$in));
+
+  // 3. 0-hit pathogen short-circuit: interolog_aestivums must receive 0 queries
+  const wheatDb3 = createSeededWheatDb();
+  const zeroJob = await runPpiJob(
+    {
+      category: 'interolog',
+      hspecies: 'interolog_aestivums',
+      ids: 'pathogen',
+      stype: 'accession',
+      genes: 'NONEXISTENT_PATHOGEN_999',
+      intdb: 'hpidb,mint',
+    },
+    { wheatDb: wheatDb3, resultsDb: resultsDb1 }
+  );
+  assert.equal(zeroJob.count, 0);
+  assert.equal(
+    wheatDb3.queryLog.filter((q) => q.collection === 'interolog_aestivums').length,
+    0,
+    '0-hit pathogen query must skip host BLAST table completely'
+  );
+});

@@ -23,6 +23,9 @@ const {
 const INTDB_CONCURRENCY = 4;
 const PPI_CHUNK_SIZE = 2500;
 const PPI_CHUNK_CONCURRENCY = 6;
+const BRIDGE_WHOLE_MAX_SSEQS = 1200;
+const BRIDGE_ACCESSION_MAX_SSEQS = 5000;
+const BRIDGE_MAX_PARTNER_SSEQS = 20000;
 const INSERT_BATCH_SIZE = 5000;
 const INDEX_THRESHOLD_ROWS = 500;
 const MAX_DOMAIN_JOB_ROWS = Number(process.env.MAX_DOMAIN_JOB_ROWS) || 50000;
@@ -135,42 +138,6 @@ async function runInterologForSpecies({
     }
 
     const projection = { _id: 0, qseqid: 1, sseqid: 1 };
-    const [hostBlastRows, pathBlastRows] = await Promise.all([
-      hostBlastModel.find(hostFilter, projection).lean(),
-      pathBlastModel.find(pathFilter, projection).lean(),
-    ]);
-
-    const hostMap = buildBlastSseqMap(hostBlastRows);
-    const pathMap = buildBlastSseqMap(pathBlastRows);
-    if (hostMap.size === 0 || pathMap.size === 0) {
-      return [];
-    }
-
-    const hostSseqAll = expandSseqCandidates(hostMap.keys());
-    const pathSseqAll = expandSseqCandidates(pathMap.keys());
-
-    // Chunk the larger sseqid side into chunks of 2,500 (and cap smaller side at 5,000 if huge)
-    let chunkPairs = [];
-    if (hostSseqAll.length >= pathSseqAll.length) {
-      const hostChunks = chunkArray(hostSseqAll, PPI_CHUNK_SIZE);
-      const pathChunks =
-        pathSseqAll.length > PPI_CHUNK_SIZE * 2 ? chunkArray(pathSseqAll, PPI_CHUNK_SIZE * 2) : [pathSseqAll];
-      for (const hChunk of hostChunks) {
-        for (const pChunk of pathChunks) {
-          chunkPairs.push({ hChunk, pChunk });
-        }
-      }
-    } else {
-      const pathChunks = chunkArray(pathSseqAll, PPI_CHUNK_SIZE);
-      const hostChunks =
-        hostSseqAll.length > PPI_CHUNK_SIZE * 2 ? chunkArray(hostSseqAll, PPI_CHUNK_SIZE * 2) : [hostSseqAll];
-      for (const pChunk of pathChunks) {
-        for (const hChunk of hostChunks) {
-          chunkPairs.push({ hChunk, pChunk });
-        }
-      }
-    }
-
     const ppiProjection = {
       _id: 0,
       ProteinA: 1,
@@ -181,53 +148,197 @@ async function runInterologForSpecies({
       PMID: 1,
     };
 
-    // Build decoupled forward and reverse query tasks (NEVER $or!)
-    const queryTasks = [];
-    for (const { hChunk, pChunk } of chunkPairs) {
-      queryTasks.push({ direction: 'forward', hChunk, pChunk });
-      queryTasks.push({ direction: 'reverse', hChunk, pChunk });
+    const hasHostAcc = Boolean(hostCandidates && hostCandidates.length > 0);
+    const hasPathAcc = Boolean(pathogenCandidates && pathogenCandidates.length > 0);
+    // Query the smaller / accession-filtered BLAST side first (interolog_tindicas is 22x smaller when unfiltered)
+    const firstSide = hasHostAcc && !hasPathAcc ? 'host' : 'pathogen';
+    const firstBlastModel = firstSide === 'host' ? hostBlastModel : pathBlastModel;
+    const secondBlastModel = firstSide === 'host' ? pathBlastModel : hostBlastModel;
+    const firstFilter = firstSide === 'host' ? hostFilter : pathFilter;
+    const secondFilter = firstSide === 'host' ? pathFilter : hostFilter;
+
+    const firstBlastRows = await firstBlastModel.find(firstFilter, projection).lean();
+    const firstMap = buildBlastSseqMap(firstBlastRows);
+    if (firstMap.size === 0) {
+      return [];
     }
+
+    const bridgeThreshold =
+      hasHostAcc || hasPathAcc ? BRIDGE_ACCESSION_MAX_SSEQS : BRIDGE_WHOLE_MAX_SSEQS;
 
     const dbRows = [];
     const seenKeys = new Set();
 
+    const appendMatchedRow = (doc, hostMapRef, pathMapRef, hostRole) => {
+      const protAStr = String(doc.ProteinA ?? '');
+      const protBStr = String(doc.ProteinB ?? '');
+      const hostGenes = hostRole === 'A' ? hostMapRef.get(protAStr) : hostMapRef.get(protBStr);
+      const pathGenes = hostRole === 'A' ? pathMapRef.get(protBStr) : pathMapRef.get(protAStr);
+      if (!hostGenes || !pathGenes) return;
+
+      const method = doc.Method == null ? '' : String(doc.Method);
+      const type = doc.Type == null ? '' : String(doc.Type);
+      const confidence = doc.Confidence == null ? '' : String(doc.Confidence);
+      const pmid = doc.PMID == null ? '' : String(doc.PMID);
+
+      for (const hGene of hostGenes) {
+        for (const pGene of pathGenes) {
+          const dedupKey = `${hGene}\0${pGene}\0${protAStr}\0${protBStr}\0${dbName}\0${method}\0${type}\0${confidence}\0${pmid}`;
+          if (seenKeys.has(dedupKey)) continue;
+          seenKeys.add(dedupKey);
+          dbRows.push({
+            Host_Protein: hGene,
+            Pathogen_Protein: pGene,
+            ProteinA: doc.ProteinA,
+            ProteinB: doc.ProteinB,
+            intdb_x: dbName,
+            Method: method,
+            Type: type,
+            Confidence: confidence,
+            PMID: pmid,
+          });
+        }
+      }
+    };
+
+    // Fast Two-Stage PPI-Bridged Join: avoids scanning 67M wheat BLAST rows when first side is selective
+    if (firstMap.size <= bridgeThreshold) {
+      const firstSseqAll = expandSseqCandidates(firstMap.keys());
+      const firstChunks = chunkArray(firstSseqAll, PPI_CHUNK_SIZE);
+      const bridgeTasks = [];
+      for (const fChunk of firstChunks) {
+        bridgeTasks.push({ hostRole: 'A', fChunk });
+        bridgeTasks.push({ hostRole: 'B', fChunk });
+      }
+
+      const bridgedEdges = [];
+      const partnerSseqSet = new Set();
+
+      await runWithConcurrency(bridgeTasks, PPI_CHUNK_CONCURRENCY, async ({ hostRole, fChunk }) => {
+        // Decoupled forward & reverse B-tree index queries (NEVER $or!)
+        const ppiFilter =
+          firstSide === 'host'
+            ? hostRole === 'A'
+              ? { ProteinA: { $in: fChunk } }
+              : { ProteinB: { $in: fChunk } }
+            : hostRole === 'A'
+            ? { ProteinB: { $in: fChunk } }
+            : { ProteinA: { $in: fChunk } };
+
+        const ppiDocs = await ppiModel.find(ppiFilter, ppiProjection).lean();
+        for (const doc of ppiDocs || []) {
+          const firstVal =
+            firstSide === 'host'
+              ? hostRole === 'A'
+                ? String(doc.ProteinA ?? '')
+                : String(doc.ProteinB ?? '')
+              : hostRole === 'A'
+              ? String(doc.ProteinB ?? '')
+              : String(doc.ProteinA ?? '');
+          if (!firstMap.has(firstVal)) continue;
+
+          const partnerVal =
+            firstSide === 'host'
+              ? hostRole === 'A'
+                ? String(doc.ProteinB ?? '')
+                : String(doc.ProteinA ?? '')
+              : hostRole === 'A'
+              ? String(doc.ProteinA ?? '')
+              : String(doc.ProteinB ?? '');
+          if (!partnerVal) continue;
+
+          partnerSseqSet.add(partnerVal);
+          bridgedEdges.push({ doc, hostRole });
+        }
+      });
+
+      if (partnerSseqSet.size === 0) {
+        return [];
+      }
+
+      let secondBlastRows;
+      const partnerCandidates = expandSseqCandidates(partnerSseqSet);
+      if (secondFilter.qseqid || partnerCandidates.length > BRIDGE_MAX_PARTNER_SSEQS) {
+        secondBlastRows = await secondBlastModel.find(secondFilter, projection).lean();
+      } else {
+        const partnerChunks = chunkArray(partnerCandidates, PPI_CHUNK_SIZE);
+        const blastChunks = await runWithConcurrency(
+          partnerChunks,
+          PPI_CHUNK_CONCURRENCY,
+          async (pChunk) =>
+            secondBlastModel.find({ ...secondFilter, sseqid: { $in: pChunk } }, projection).lean()
+        );
+        secondBlastRows = blastChunks.flat();
+      }
+
+      const secondMap = buildBlastSseqMap(secondBlastRows);
+      if (secondMap.size === 0) {
+        return [];
+      }
+
+      const hostMap = firstSide === 'host' ? firstMap : secondMap;
+      const pathMap = firstSide === 'host' ? secondMap : firstMap;
+      for (const { doc, hostRole } of bridgedEdges) {
+        appendMatchedRow(doc, hostMap, pathMap, hostRole);
+      }
+
+      return dbRows;
+    }
+
+    // Fallback for ultra-relaxed whole-proteome scans (>1,200 unique pathogen sseqids)
+    const secondBlastRows = await secondBlastModel.find(secondFilter, projection).lean();
+    const secondMap = buildBlastSseqMap(secondBlastRows);
+    if (secondMap.size === 0) {
+      return [];
+    }
+
+    const hostMap = firstSide === 'host' ? firstMap : secondMap;
+    const pathMap = firstSide === 'host' ? secondMap : firstMap;
+    const hostSseqAll = expandSseqCandidates(hostMap.keys());
+    const pathSseqAll = expandSseqCandidates(pathMap.keys());
+
+    // Chunk the larger sseqid side into chunks of 2,500 (and cap smaller side at 5,000 if huge)
+    const chunkPairs = [];
+    if (hostSseqAll.length >= pathSseqAll.length) {
+      const hostChunks = chunkArray(hostSseqAll, PPI_CHUNK_SIZE);
+      const pathChunks =
+        pathSseqAll.length > PPI_CHUNK_SIZE * 2
+          ? chunkArray(pathSseqAll, PPI_CHUNK_SIZE * 2)
+          : [pathSseqAll];
+      for (const hChunk of hostChunks) {
+        for (const pChunk of pathChunks) {
+          chunkPairs.push({ hChunk, pChunk });
+        }
+      }
+    } else {
+      const pathChunks = chunkArray(pathSseqAll, PPI_CHUNK_SIZE);
+      const hostChunks =
+        hostSseqAll.length > PPI_CHUNK_SIZE * 2
+          ? chunkArray(hostSseqAll, PPI_CHUNK_SIZE * 2)
+          : [hostSseqAll];
+      for (const pChunk of pathChunks) {
+        for (const hChunk of hostChunks) {
+          chunkPairs.push({ hChunk, pChunk });
+        }
+      }
+    }
+
+    // Build decoupled forward and reverse query tasks (NEVER $or!)
+    const queryTasks = [];
+    for (const { hChunk, pChunk } of chunkPairs) {
+      queryTasks.push({ hostRole: 'A', hChunk, pChunk });
+      queryTasks.push({ hostRole: 'B', hChunk, pChunk });
+    }
+
     await runWithConcurrency(queryTasks, PPI_CHUNK_CONCURRENCY, async (task) => {
       const ppiFilter =
-        task.direction === 'forward'
+        task.hostRole === 'A'
           ? { ProteinA: { $in: task.hChunk }, ProteinB: { $in: task.pChunk } }
           : { ProteinB: { $in: task.hChunk }, ProteinA: { $in: task.pChunk } };
 
       const ppiDocs = await ppiModel.find(ppiFilter, ppiProjection).lean();
       for (const doc of ppiDocs || []) {
-        const protAStr = String(doc.ProteinA ?? '');
-        const protBStr = String(doc.ProteinB ?? '');
-        const hostGenes = task.direction === 'forward' ? hostMap.get(protAStr) : hostMap.get(protBStr);
-        const pathGenes = task.direction === 'forward' ? pathMap.get(protBStr) : pathMap.get(protAStr);
-        if (!hostGenes || !pathGenes) continue;
-
-        const method = doc.Method == null ? '' : String(doc.Method);
-        const type = doc.Type == null ? '' : String(doc.Type);
-        const confidence = doc.Confidence == null ? '' : String(doc.Confidence);
-        const pmid = doc.PMID == null ? '' : String(doc.PMID);
-
-        for (const hGene of hostGenes) {
-          for (const pGene of pathGenes) {
-            const dedupKey = `${hGene}\0${pGene}\0${protAStr}\0${protBStr}\0${dbName}\0${method}\0${type}\0${confidence}\0${pmid}`;
-            if (seenKeys.has(dedupKey)) continue;
-            seenKeys.add(dedupKey);
-            dbRows.push({
-              Host_Protein: hGene,
-              Pathogen_Protein: pGene,
-              ProteinA: doc.ProteinA,
-              ProteinB: doc.ProteinB,
-              intdb_x: dbName,
-              Method: method,
-              Type: type,
-              Confidence: confidence,
-              PMID: pmid,
-            });
-          }
-        }
+        appendMatchedRow(doc, hostMap, pathMap, task.hostRole);
       }
     });
 
