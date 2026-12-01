@@ -256,7 +256,13 @@ function walkJsAndConfigFiles(rootDir) {
   const results = [];
   const entries = fs.readdirSync(rootDir, { withFileTypes: true });
   for (const entry of entries) {
-    if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'package-lock.json') {
+    if (
+      entry.name === 'node_modules' ||
+      entry.name === '.git' ||
+      entry.name === 'package-lock.json' ||
+      entry.name === '.env' ||
+      /\.(db|sqlite|sqlite3|wal|shm|journal)$/i.test(entry.name)
+    ) {
       continue;
     }
     const full = path.join(rootDir, entry.name);
