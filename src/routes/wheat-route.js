@@ -1,403 +1,199 @@
+'use strict';
+
 const express = require('express');
-const router = express.Router();
-const getPPI = require("../introlog/introlog");
-const GO = require("../models/GO");
-const KEGG = require("../models/KEGG");
-const Interpro = require("../models/Interpro"); 
-const Local = require("../models/Local");
-const TF = require("../models/TF");
-const Effector =require("../models/Effector");
-const mongoose = require('mongoose');
+const { getWheatDb, getResultsDb } = require('../db');
+const { streamCsvAttachment } = require('../utils/csv');
+const {
+  queryAnnotation,
+  getAnnotationExportSource,
+} = require('../services/annotationService');
+const {
+  queryDomainResults,
+  queryDomainNetwork,
+  prepareDomainDownload,
+} = require('../services/domainService');
+const { runPpiJob } = require('../services/ppiService');
+const {
+  queryJobResults,
+  queryJobNetwork,
+  prepareJobDownload,
+} = require('../services/resultService');
 
-const wheatSchema = new mongoose.Schema({
-    Host_Protein: {type:String},
-    Pathogen_Protein: {type:String},
-    ProteinA: {type:String},
-    ProteinB: {type:String},
-    intdb_x: {type:String},
-    Method: {type:String},
-    Type: {type:String},
-    Confidence: {type:String},
-    PMID: {type:String},
-});
-
-const DomainSchema = new mongoose.Schema({
-  Host_Protein: {type:String},
-  Pathogen_Protein: {type:String},
-  ProteinA: {type:String},
-  ProteinB: {type:String},
-  intdb: {type:String},
-  DomianA_name :{type:String},
-  DomianA_interpro :{type:String},
-  DomianB_name :{type:String},
-  DomianB_interpro :{type:String},
-  score: {type:Number},
-});
-
-function getItems(input) {
-  var arr = input, obj = {};
-  for (var i = 0; i < arr.length; i++) {
-    if (!obj[arr[i].name]) {
-      obj[arr[i].name] = 1;
-    } else if (obj[arr[i].name]) {
-      obj[arr[i].name] += 1;
-    }
-  }
-  return obj;
-}
-
-function normalizeSpecies(species) {
-  if (!species) return "";
-  const normalized = String(species).toLowerCase().trim();
-  const aliasMap = {
-    aestivums: "aestivum",
-    aestivumns: "aestivum",
-    turgidums: "turgidum",
-    tindicas: "tindica",
+function asyncHandler(fn) {
+  return function wrappedRouteHandler(req, res, next) {
+    Promise.resolve(fn(req, res, next)).catch(next);
   };
-  return aliasMap[normalized] || normalized;
 }
 
-function getSpeciesModel(modelMap, species) {
-  const key = normalizeSpecies(species);
-  return modelMap[key];
+function isCsvFormat(query = {}) {
+  return String(query.format || '').toLowerCase().trim() === 'csv';
 }
 
-router.route('/ppi').post(async(req, res) => {
+function createWheatRouter(deps = {}) {
+  const router = express.Router();
+  const resolveWheatDb = () => deps.wheatDb || getWheatDb();
+  const resolveResultsDb = () => deps.resultsDb || getResultsDb();
 
+  router.get('/health', (_req, res) => {
+    res.json({ ok: true, service: 'wheatbackend' });
+  });
 
-  const body = JSON.parse(JSON.stringify(req.body));
-  console.log(body);
+  // Annotation endpoints
+  const annotationRouteMap = [
+    { path: '/go', type: 'go' },
+    { path: '/kegg', type: 'kegg' },
+    { path: '/pathway', type: 'kegg' },
+    { path: '/interpro', type: 'interpro' },
+    { path: '/local', type: 'local' },
+    { path: '/tf', type: 'tf' },
+    { path: '/effector', type: 'effector' },
+    { path: '/virulence', type: 'effector' },
+  ];
 
-//  let results = 'kbunt1653501842990result
-let results = await getPPI(body.category,body.hspecies, body.pspecies, body.hi, body.hc, body.he,body.pi,body.pc,body.pe, body.intdb, body.domdb, body.genes, body.ids )
- res.json(results)
-console.log(results)
- 
+  for (const { path, type } of annotationRouteMap) {
+    router.get(
+      path,
+      asyncHandler(async (req, res) => {
+        const wheatDb = resolveWheatDb();
+        if (isCsvFormat(req.query)) {
+          const { columns, source, filename } = await getAnnotationExportSource(type, req.query, {
+            wheatDb,
+            maxRows: 50000,
+          });
+          await streamCsvAttachment({
+            req,
+            res,
+            filename,
+            columns,
+            source,
+            maxRows: 50000,
+          });
+          return;
+        }
+
+        const result = await queryAnnotation(type, req.query, { wheatDb });
+        res.json(result);
+      })
+    );
+  }
+
+  // Pure Node.js Interolog, Consensus, Domain & 2-Host Comparison PPI endpoint
+  router.post(
+    '/ppi',
+    asyncHandler(async (req, res) => {
+      const { resultId } = await runPpiJob(req.body || {}, {
+        wheatDb: resolveWheatDb(),
+        resultsDb: resolveResultsDb(),
+      });
+      res.json(resultId);
+    })
+  );
+
+  // Paginated multi-DB Domain results
+  const handleDomainResults = asyncHandler(async (req, res) => {
+    const params = req.method === 'POST' ? { ...req.query, ...(req.body || {}) } : req.query;
+    const response = await queryDomainResults(params, {
+      wheatDb: resolveWheatDb(),
+    });
+    res.json(response);
+  });
+
+  router.post('/domain_results', handleDomainResults);
+  router.get('/domain_results', handleDomainResults);
+
+  // Paginated Job results (kbunt_results)
+  router.get(
+    '/results',
+    asyncHandler(async (req, res) => {
+      const response = await queryJobResults(req.query, {
+        resultsDb: resolveResultsDb(),
+      });
+      res.json(response);
+    })
+  );
+
+  // Cytoscape Network endpoint (supports both job results and domain mode)
+  router.get(
+    '/network',
+    asyncHandler(async (req, res) => {
+      const category = String(req.query.category || '').toLowerCase().trim();
+      const isDomainMode =
+        category === 'domain' ||
+        (!req.query.results && Boolean(req.query.species || req.query.intdb || req.query.domdb));
+
+      if (isDomainMode) {
+        const response = await queryDomainNetwork(req.query, {
+          wheatDb: resolveWheatDb(),
+        });
+        res.json(response);
+        return;
+      }
+
+      const response = await queryJobNetwork(req.query, {
+        resultsDb: resolveResultsDb(),
+      });
+      res.json(response);
+    })
+  );
+
+  // Job results download (JSON or streaming CSV)
+  router.get(
+    '/download',
+    asyncHandler(async (req, res) => {
+      const prepared = await prepareJobDownload(req.query, {
+        resultsDb: resolveResultsDb(),
       });
 
-router.route('/results/').get(async(req,res) =>{
-    let {results,page,  size} = req.query
-    if(!page){
-        page = 1
-      }
-     if (page){
-       page = parseInt(page) + 1
-     }
-      if (!size){
-        size = 1000
-      }
-
-      const limit = parseInt(size)
-
-      const skip = (page-1) * size;
-      const resultsdb = mongoose.connection.useDb("kbunt_results")
-      const Results = resultsdb.model(results, wheatSchema)
-
-      let final = await Results.find({}).limit(limit).skip(skip).exec()
-      let counts = await Results.count()
-      let host_protein =await Results.distinct("Host_Protein")
-     
-      let pathogen_protein =await Results.distinct('Pathogen_Protein')
-      res.json({'results':final,'total':counts,'hostcount':host_protein.length,'pathogencount':pathogen_protein.length})
-
-})
-
-router.route('/download/').get(async(req,res) =>{
-  let {results} = req.query
-  
-    const resultsdb = mongoose.connection.useDb("kbunt_results")
-    const Results = resultsdb.model(results, wheatSchema)
-
-    let final = await Results.find({})
-   
-    res.json({'results':final})
-
-})
-
-router.route('/domain_download/').get(async(req,res) =>{
-  let {species, intdb} = req.query
-  
-    const table = 'domain_'+intdb.toLowerCase()+'_'+species
-    console.log(table)
-    
-    const resultsdb = mongoose.connection.useDb("wheatbackend")
-    const Results = resultsdb.model(table, DomainSchema)
-    
-    let final = await Results.find({})
-   
-    res.json({'results':final})
-
-})
- 
-router.route('/domain_results/').post(async(req,res) =>{
-
-  const body = JSON.parse(JSON.stringify(req.body));
-  console.log(body);
-
-  // let {species,page,  size, genes,idt, intdb} = req.query
-  let page;
-  let size;
-  if(!body.page){
-      page = 1 
-    }
-   if (body.page){
-     page = parseInt(body.page) + 1
-   }
-    if (!body.size){
-      size = 10
-    }
-
-    const table = 'domain_'+body.intdb.toLowerCase()+'_'+body.species
-    console.log(table)
-    const limit = parseInt(body.size)
-
-    const skip = (page-1) * body.size;
-    const resultsdb = mongoose.connection.useDb("wheatbackend")
-    const Results = resultsdb.model(table, DomainSchema)
-    let final;
-    let counts;
-    let host_protein;
-    let pathogen_protein;
-
-    console.log(body.idt)
-    console.log(body.genes)
-    if (body.genes.length>0){
-      if (body.idt==='host'){
-        final = await Results.find({'Host_Protein':{'$in':body.genes}}).limit(limit).skip(skip).exec()
-        counts = await Results.count({'Host_Protein':{'$in':body.genes}})
-        host_protein =await Results.distinct("Host_Protein")
-        pathogen_protein =await Results.distinct('Pathogen_Protein')
-      }
-      if (body.idt==='pathogen'){
-        console.log("yes")
-        final = await Results.find({'Pathogen_Protein':{'$in':body.genes}}).limit(limit).skip(skip).exec()
-        
-        counts = await Results.count({'Pathogen_Protein':{'$in':body.genes}})
-
-        let fd = await Results.find({'Pathogen_Protein':{'$in':body.genes}})
-        // host_protein =await Results.distinct("Host_Protein")
-        // pathogen_protein =await Results.distinct('Pathogen_Protein')
-
-        // console.log(final)
-        host_protein =[... new Set(fd.map(data => data.Host_Protein))]
-        console.log(host_protein.length)
-        pathogen_protein =[... new Set(fd.map(data => data.Pathogen_Protein))]
-        // console.log(pathogen_protein)
-      }
-      
-    }
-
-    if (body.genes.length===0) {
-      final = await Results.find({}).limit(limit).skip(skip).exec()
-      counts = await Results.count()
-      host_protein =await Results.distinct("Host_Protein")
-      pathogen_protein =await Results.distinct('Pathogen_Protein')
-    }
-    
-    
-    res.json({'results':final,'total':counts,'hostcount':host_protein.length,'pathogencount':pathogen_protein.length})
-
-})
-router.route('/network/').get(async(req,res) =>{
-  let {results} = req.query
-
-    const resultsdb = mongoose.connection.useDb("kbunt_results")
-    const Results = resultsdb.model(results, wheatSchema)
-
-    let final = await Results.find().exec()
-    let counts = await Results.count()
-    let host_protein =await Results.distinct("Host_Protein")
-   
-    let pathogen_protein =await Results.distinct('Pathogen_Protein')
-    res.json({'results':final,'total':counts,'hostcount':host_protein.length,'pathogencount':pathogen_protein.length})
-
-})
-
-
-
-
-router.route('/go/').get(async(req, res) => {
-
- 
-
-  let {species, page, size} = req.query
-    if(!page){
-        page = 1
-      }
-     if (page){
-       page = parseInt(page) + 1
-     }
-      if (!size){
-        size = 10
+      if (isCsvFormat(req.query)) {
+        await streamCsvAttachment({
+          req,
+          res,
+          filename: prepared.filename,
+          columns: prepared.columns,
+          source: prepared.source,
+          maxRows: Number.MAX_SAFE_INTEGER,
+        });
+        return;
       }
 
-      const limit = parseInt(size)
+      const results = await prepared.fetchAll();
+      res.json({ results });
+    })
+  );
 
-      const skip = (page-1) * size;
+  // Domain interactions download (JSON or streaming CSV, capped at 100,000 rows)
+  router.get(
+    '/domain_download',
+    asyncHandler(async (req, res) => {
+      const prepared = await prepareDomainDownload(req.query, {
+        wheatDb: resolveWheatDb(),
+        maxRows: 100000,
+      });
 
-      const goModel = getSpeciesModel(GO, species);
-      if (!goModel) {
-        return res.status(400).json({ error: "Invalid species parameter" });
+      if (isCsvFormat(req.query)) {
+        await streamCsvAttachment({
+          req,
+          res,
+          filename: prepared.filename,
+          columns: prepared.columns,
+          source: prepared.source,
+          maxRows: 100000,
+        });
+        return;
       }
 
-      let go_results = await goModel.find().limit(limit).skip(skip).exec()
-      let total = await goModel.countDocuments()
-      let knum = await goModel.distinct('term')
-      console.log(knum.length)
-      res.json({'data':go_results, 'total':total})
-
-})
-
-
-router.route('/kegg/').get(async(req, res) => {
-
- 
-
-  let {species, page, size} = req.query
-    if(!page){
-        page = 1
+      const results = [];
+      for await (const row of prepared.source) {
+        results.push(row);
       }
-     if (page){
-       page = parseInt(page) + 1
-     }
-      if (!size){
-        size = 10
-      }
+      res.json({ results });
+    })
+  );
 
-      const limit = parseInt(size)
+  return router;
+}
 
-      const skip = (page-1) * size;
+const defaultRouter = createWheatRouter();
+defaultRouter.createWheatRouter = createWheatRouter;
 
-      const keggModel = getSpeciesModel(KEGG, species);
-      if (!keggModel) {
-        return res.status(400).json({ error: "Invalid species parameter" });
-      }
-
-      let kegg_results = await keggModel.find().limit(limit).skip(skip).exec()
-      let total = await keggModel.countDocuments()
-
-      res.json({'data':kegg_results, 'total':total})
-
-})
-
-
-
-router.route('/interpro/').get(async(req, res) => {
-
-  let {species, page, size} = req.query
-    if(!page){
-        page = 1
-      }
-     if (page){
-       page = parseInt(page) + 1
-     }
-      if (!size){
-        size = 10
-      }
-
-      const limit = parseInt(size)
-
-      const skip = (page-1) * size;
-
-      const interproModel = getSpeciesModel(Interpro, species);
-      if (!interproModel) {
-        return res.status(400).json({ error: "Invalid species parameter" });
-      }
-
-      let interpro_results = await interproModel.find().limit(limit).skip(skip).exec()
-      let total = await interproModel.countDocuments()
-
-      res.json({'data':interpro_results, 'total':total})
-
-})
-
-router.route('/local/').get(async(req, res) => {
-
-  let {species, page, size} = req.query
-    if(!page){
-        page = 1
-      }
-     if (page){
-       page = parseInt(page) + 1
-     }
-      if (!size){
-        size = 10
-      }
-
-      const limit = parseInt(size)
-
-      const skip = (page-1) * size;
-
-      const localModel = getSpeciesModel(Local, species);
-      if (!localModel) {
-        return res.status(400).json({ error: "Invalid species parameter" });
-      }
-
-      let local_results = await localModel.find().limit(limit).skip(skip).exec()
-      let total = await localModel.countDocuments()
-
-      res.json({'data':local_results, 'total':total})
-
-})
-
-router.route('/tf/').get(async(req, res) => {
-
-  let {species, page, size} = req.query
-    if(!page){
-        page = 1
-      }
-     if (page){
-       page = parseInt(page) + 1
-     }
-      if (!size){
-        size = 10
-      }
-
-      const limit = parseInt(size)
-
-      const skip = (page-1) * size;
-
-      const tfModel = getSpeciesModel(TF, species);
-      if (!tfModel) {
-        return res.status(400).json({ error: "Invalid species parameter" });
-      }
-
-      let transcription_results = await tfModel.find().limit(limit).skip(skip).exec()
-      let total = await tfModel.countDocuments()
-
-      res.json({'data':transcription_results, 'total':total})
-
-})
-
-router.route('/effector/').get(async(req, res) => {
-
-  let {species, page, size} = req.query
-    if(!page){
-        page = 1
-      }
-     if (page){
-       page = parseInt(page) + 1
-     }
-      if (!size){
-        size = 10
-      }
-
-      let query = {
-        'type': species
-      }
-
-      const limit = parseInt(size)
-
-      const skip = (page-1) * size;
-
-      let effector_results = await Effector['tindica'].find(query).limit(limit).skip(skip).exec()
-      let total = await Effector['tindica'].count(query)
-
-      res.json({'data':effector_results, 'total':total})
-
-})
-
-
-
-module.exports = router;
+module.exports = defaultRouter;

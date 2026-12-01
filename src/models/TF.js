@@ -1,18 +1,24 @@
-const mongoose = require('mongoose');
+'use strict';
 
-const TFSchema = new mongoose.Schema({
+const { getWheatDb, getOrCreateModel } = require('../db');
+const { TFSchema } = require('./schemas');
 
-    'gene': {type:String}, 
-    'tf_family': {type:String},
-    
-});
-
-const resultsdb = mongoose.connection.useDb("wheatbackend")
-const TFAestivums = resultsdb.model('tf_aestivums', TFSchema)
-const TFTurgidums = resultsdb.model('tf_turgidums', TFSchema)
-
-module.exports ={
-    'aestivum':TFAestivums,
-    'turgidum':TFTurgidums,
-   
+function getTFModel(species, db = getWheatDb()) {
+  const map = {
+    aestivum: 'tf_aestivums',
+    turgidum: 'tf_turgidums',
+  };
+  const collection = map[species];
+  return collection ? getOrCreateModel(db, collection, TFSchema) : null;
 }
+
+module.exports = {
+  get aestivum() {
+    return getTFModel('aestivum');
+  },
+  get turgidum() {
+    return getTFModel('turgidum');
+  },
+  getTFModel,
+  TFSchema,
+};

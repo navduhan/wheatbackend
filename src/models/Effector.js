@@ -1,19 +1,17 @@
-const mongoose = require('mongoose');
+'use strict';
 
-const EffectorSchema = new mongoose.Schema({
+const { getWheatDb, getOrCreateModel } = require('../db');
+const { EffectorSchema } = require('./schemas');
 
-    'gene': {type:String}, 
-    'length': {type:Number},
-    'description':{type:String},
-    'type':{type:String},
-    
-});
-
-const resultsdb = mongoose.connection.useDb("wheatbackend")
-
-const EffectorTindicas = resultsdb.model('effector_tindicas', EffectorSchema)
-
-module.exports ={
-    
-    'tindica':EffectorTindicas,
+function getEffectorModel(species = 'tindica', db = getWheatDb()) {
+  if (species !== 'tindica') return null;
+  return getOrCreateModel(db, 'effector_tindicas', EffectorSchema);
 }
+
+module.exports = {
+  get tindica() {
+    return getEffectorModel('tindica');
+  },
+  getEffectorModel,
+  EffectorSchema,
+};

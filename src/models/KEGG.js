@@ -1,20 +1,28 @@
-const mongoose = require('mongoose');
+'use strict';
 
-const KEGGSchema = new mongoose.Schema({
+const { getWheatDb, getOrCreateModel } = require('../db');
+const { KEGGSchema } = require('./schemas');
 
-    'gene': {type:String},
-    'pathway':{type:String}, 
-    'description': {type:String},
-    
-});
-
-const resultsdb = mongoose.connection.useDb("wheatbackend")
-const KEGGAestivums = resultsdb.model('kegg_aestivums', KEGGSchema)
-const KEGGTurgidums = resultsdb.model('kegg_turgidums', KEGGSchema)
-const KEGGTindicas = resultsdb.model('kegg_tindicas', KEGGSchema)
-
-module.exports ={
-    'aestivum':KEGGAestivums,
-    'turgidum':KEGGTurgidums,
-    'tindica':KEGGTindicas,
+function getKEGGModel(species, db = getWheatDb()) {
+  const map = {
+    aestivum: 'kegg_aestivums',
+    turgidum: 'kegg_turgidums',
+    tindica: 'kegg_tindicas',
+  };
+  const collection = map[species];
+  return collection ? getOrCreateModel(db, collection, KEGGSchema) : null;
 }
+
+module.exports = {
+  get aestivum() {
+    return getKEGGModel('aestivum');
+  },
+  get turgidum() {
+    return getKEGGModel('turgidum');
+  },
+  get tindica() {
+    return getKEGGModel('tindica');
+  },
+  getKEGGModel,
+  KEGGSchema,
+};

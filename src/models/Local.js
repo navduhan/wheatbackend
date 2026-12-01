@@ -1,19 +1,28 @@
-const mongoose = require('mongoose');
+'use strict';
 
-const LocalSchema = new mongoose.Schema({
+const { getWheatDb, getOrCreateModel } = require('../db');
+const { LocalSchema } = require('./schemas');
 
-    'gene': {type:String}, 
-    'location': {type:String},
-    
-});
-
-const resultsdb = mongoose.connection.useDb("wheatbackend")
-const LocalAestivums = resultsdb.model('local_aestivums', LocalSchema)
-const LocalTurgidums = resultsdb.model('local_turgidums', LocalSchema)
-const LocalTindicas = resultsdb.model('local_tindicas', LocalSchema)
-
-module.exports ={
-    'aestivum':LocalAestivums,
-    'turgidum':LocalTurgidums,
-    'tindica':LocalTindicas,
+function getLocalModel(species, db = getWheatDb()) {
+  const map = {
+    aestivum: 'local_aestivums',
+    turgidum: 'local_turgidums',
+    tindica: 'local_tindicas',
+  };
+  const collection = map[species];
+  return collection ? getOrCreateModel(db, collection, LocalSchema) : null;
 }
+
+module.exports = {
+  get aestivum() {
+    return getLocalModel('aestivum');
+  },
+  get turgidum() {
+    return getLocalModel('turgidum');
+  },
+  get tindica() {
+    return getLocalModel('tindica');
+  },
+  getLocalModel,
+  LocalSchema,
+};

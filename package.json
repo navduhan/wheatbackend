@@ -1,14 +1,23 @@
 {
   "name": "wheatbackend",
-  "version": "1.0.0",
-  "description": "",
+  "version": "2.0.0",
+  "description": "Pure Node.js + Express + Mongoose 8 backend for TritiKBdb",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "update": "git pull origin master && npm i && pm2 restart wheatbackend",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "db:indexes": "node scripts/create-mongo-indexes.js",
+    "db:summaries": "node scripts/build-domain-summaries.js",
+    "test": "node --test test/*.test.js"
   },
-  "keywords": [],
+  "keywords": [
+    "tritikbdb",
+    "wheat",
+    "karnal-bunt",
+    "interactome",
+    "express",
+    "mongoose"
+  ],
   "author": "",
   "license": "ISC",
   "dependencies": {

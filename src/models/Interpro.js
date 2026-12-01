@@ -1,25 +1,28 @@
-const mongoose = require('mongoose');
+'use strict';
 
-const InterproSchema = new mongoose.Schema({
+const { getWheatDb, getOrCreateModel } = require('../db');
+const { InterproSchema } = require('./schemas');
 
-    'gene': {type:String},
-    'length':{type:Number}, 
-    'interpro_id': {type:String},
-    'sourcedb': {type:String},
-    'domain': {type:String},
-    'domain_description': {type:String},
-    'score': {type:Number},
-    
-    
-});
-
-const resultsdb = mongoose.connection.useDb("wheatbackend")
-const InterproAestivums = resultsdb.model('interpro_aestivums', InterproSchema)
-const InterproTurgidums = resultsdb.model('interpro_turgidums', InterproSchema)
-const InterproTindicas = resultsdb.model('interpro_tindicas', InterproSchema)
-
-module.exports ={
-    'aestivum':InterproAestivums,
-    'turgidum':InterproTurgidums,
-    'tindica':InterproTindicas,
+function getInterproModel(species, db = getWheatDb()) {
+  const map = {
+    aestivum: 'interpro_aestivums',
+    turgidum: 'interpro_turgidums',
+    tindica: 'interpro_tindicas',
+  };
+  const collection = map[species];
+  return collection ? getOrCreateModel(db, collection, InterproSchema) : null;
 }
+
+module.exports = {
+  get aestivum() {
+    return getInterproModel('aestivum');
+  },
+  get turgidum() {
+    return getInterproModel('turgidum');
+  },
+  get tindica() {
+    return getInterproModel('tindica');
+  },
+  getInterproModel,
+  InterproSchema,
+};

@@ -1,28 +1,28 @@
-const mongoose = require('mongoose');
+'use strict';
 
-const GOSchema = new mongoose.Schema({
+const { getWheatDb, getOrCreateModel } = require('../db');
+const { GOSchema } = require('./schemas');
 
-    'gene': {type:String},
-    'term':{type:String}, 
-    'description': {type:String},
-    'definition': {type:String},
-    'evidence':{type:String}, 
-    'ontology':{type:String},
-    
-});
-
-
-
-const resultsdb = mongoose.connection.useDb("wheatbackend")
-const GOAestivums = resultsdb.model('go_aestivums', GOSchema)
-const GOTurgidums = resultsdb.model('go_turgidums', GOSchema)
-const GOTindicas = resultsdb.model('go_tindicas', GOSchema)
-
-module.exports ={
-    'aestivum':GOAestivums,
-    'turgidum':GOTurgidums,
-    'tindica':GOTindicas,
+function getGOModel(species, db = getWheatDb()) {
+  const map = {
+    aestivum: 'go_aestivums',
+    turgidum: 'go_turgidums',
+    tindica: 'go_tindicas',
+  };
+  const collection = map[species];
+  return collection ? getOrCreateModel(db, collection, GOSchema) : null;
 }
 
-
-
+module.exports = {
+  get aestivum() {
+    return getGOModel('aestivum');
+  },
+  get turgidum() {
+    return getGOModel('turgidum');
+  },
+  get tindica() {
+    return getGOModel('tindica');
+  },
+  getGOModel,
+  GOSchema,
+};
