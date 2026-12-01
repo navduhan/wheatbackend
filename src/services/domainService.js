@@ -230,14 +230,31 @@ async function getFilteredDomainSummary(speciesPlural, sortedDbs, filter, cacheS
   });
 }
 
-async function fetchDomainSliceRows(speciesPlural, slices, filter, wheatDb) {
+async function fetchDomainSliceRows(speciesPlural, slices, filter, wheatDb, perDbTotals = {}) {
   if (slices.length === 0) return [];
+  const isUnfiltered = !filter || Object.keys(filter).length === 0;
 
   const chunks = await Promise.all(
     slices.map(async ({ dbName, localSkip, localLimit }) => {
       const model = getDomainModel(dbName, speciesPlural, wheatDb);
       if (!model) return [];
-      const rows = await model.find(filter).skip(localSkip).limit(localLimit).lean();
+      const dbTotal = Number(perDbTotals?.[dbName]) || 0;
+
+      let rows;
+      const baseQuery = model.find(filter);
+      if (
+        isUnfiltered &&
+        dbTotal > 0 &&
+        localSkip > 10000 &&
+        localSkip > dbTotal / 2 &&
+        typeof baseQuery.sort === 'function'
+      ) {
+        const revSkip = Math.max(0, dbTotal - localSkip - localLimit);
+        const revRows = await baseQuery.sort({ _id: -1 }).skip(revSkip).limit(localLimit).lean();
+        rows = Array.isArray(revRows) ? [...revRows].reverse() : [];
+      } else {
+        rows = await baseQuery.skip(localSkip).limit(localLimit).lean();
+      }
       return rows.map((row) => normalizeDomainRow({ intdb: dbName, ...row }));
     })
   );
@@ -296,7 +313,13 @@ async function queryDomainResults(params = {}, { wheatDb = getWheatDb(), maxPage
   }
 
   const slices = planCollectionSlices(sortedDbs, summary.perDbTotals, skip, limit);
-  const results = await fetchDomainSliceRows(speciesPlural, slices, filter, wheatDb);
+  const results = await fetchDomainSliceRows(
+    speciesPlural,
+    slices,
+    filter,
+    wheatDb,
+    summary.perDbTotals
+  );
 
   return {
     results,

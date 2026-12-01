@@ -286,8 +286,31 @@ async function prepareAnnotationQuery(annotationType, query = {}, wheatDb = getW
 }
 
 async function countWithCache(model, filter) {
-  const key = `${model.modelName}:${JSON.stringify(filter)}`;
-  return annotationCountCache.getOrCompute(key, () => model.countDocuments(filter));
+  const isUnfiltered = !filter || Object.keys(filter).length === 0;
+  const key = `${model.modelName}:${isUnfiltered ? '{}' : JSON.stringify(filter)}`;
+  return annotationCountCache.getOrCompute(key, () => {
+    if (isUnfiltered && typeof model.estimatedDocumentCount === 'function') {
+      return model.estimatedDocumentCount();
+    }
+    return model.countDocuments(filter);
+  });
+}
+
+async function fetchPaginatedRows(model, filter, skip, limit, total) {
+  const isUnfiltered = !filter || Object.keys(filter).length === 0;
+  const q = model.find(filter);
+  if (
+    isUnfiltered &&
+    total > 0 &&
+    skip > 10000 &&
+    skip > total / 2 &&
+    typeof q.sort === 'function'
+  ) {
+    const revSkip = Math.max(0, total - skip - limit);
+    const revRows = await q.sort({ _id: -1 }).skip(revSkip).limit(limit).lean();
+    return Array.isArray(revRows) ? [...revRows].reverse() : [];
+  }
+  return q.skip(skip).limit(limit).lean();
 }
 
 async function queryAnnotation(annotationType, query = {}, { wheatDb = getWheatDb() } = {}) {
@@ -304,16 +327,13 @@ async function queryAnnotation(annotationType, query = {}, { wheatDb = getWheatD
   const { limit, skip } = parsePagination(query, { defaultSize: 25, maxSize: 5000 });
   const { model, filter, fallbackFilter } = prepared;
 
-  let [data, total] = await Promise.all([
-    model.find(filter).skip(skip).limit(limit).lean(),
-    countWithCache(model, filter),
-  ]);
+  let total = await countWithCache(model, filter);
+  let data = total > 0 ? await fetchPaginatedRows(model, filter, skip, limit, total) : [];
 
   if (total === 0 && fallbackFilter) {
-    [data, total] = await Promise.all([
-      model.find(fallbackFilter).skip(skip).limit(limit).lean(),
-      countWithCache(model, fallbackFilter),
-    ]);
+    total = await countWithCache(model, fallbackFilter);
+    data =
+      total > 0 ? await fetchPaginatedRows(model, fallbackFilter, skip, limit, total) : [];
   }
 
   return { data, total };
